@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.net.wifi.rtt.RangingRequest
+import android.net.wifi.rtt.RangingResult
+import android.net.wifi.rtt.RangingResultCallback
 import android.net.wifi.rtt.WifiRttManager
 import android.os.Build
 import androidx.appcompat.app.AppCompatActivity
@@ -102,10 +105,41 @@ class MainActivity : AppCompatActivity() {
                 rangingTask?.cancel() // we cancel eventual previous task
                 rangingTask =
                     timer("ranging_timer", daemon = false, initialDelay = 500, period = 250) {
-                        //TODO implement ranging with
-                        wifiRttManager
-                        // valid ranging results should be pass to viewmodel using
-                        wifiRttViewModel.onNewRangingResults(emptyList())
+                        // Measure only Wi-Fi RTT compatible AP
+                        val rttAccessPoints = wifiManager.scanResults
+                            .filter { it.is80211mcResponder }
+
+                        if (rttAccessPoints.isEmpty()) {
+                            // No measurement on this tick, propagate an empty list.
+                            wifiRttViewModel.onNewRangingResults(emptyList())
+                            return@timer
+                        }
+
+                        // Build one ranging request for all detected APs.
+                        val request = RangingRequest.Builder()
+                            .addAccessPoints(rttAccessPoints)
+                            .build()
+
+                        wifiRttManager.startRanging(
+                            request,
+                            mainExecutor,
+                            object : RangingResultCallback() {
+                                override fun onRangingResults(results: MutableList<RangingResult>) {
+                                    // Keep only usable measurements.
+                                    val validResults = results.filter { result ->
+                                        result.status == RangingResult.STATUS_SUCCESS &&
+                                            result.distanceMm >= 0 &&
+                                            result.macAddress != null
+                                    }
+                                    wifiRttViewModel.onNewRangingResults(validResults)
+                                }
+
+                                override fun onRangingFailure(code: Int) {
+                                    // On failure, force an update with no new measurements.
+                                    wifiRttViewModel.onNewRangingResults(emptyList())
+                                }
+                            }
+                        )
                     }
             }
         }

@@ -8,6 +8,9 @@ import androidx.lifecycle.map
 import ch.heigvd.iict.dma.wifirtt.config.MapConfig
 import ch.heigvd.iict.dma.wifirtt.config.MapConfigs
 import ch.heigvd.iict.dma.wifirtt.models.RangedAccessPoint
+import com.lemmingapex.trilateration.NonLinearLeastSquaresSolver
+import com.lemmingapex.trilateration.TrilaterationFunction
+import org.apache.commons.math3.fitting.leastsquares.LevenbergMarquardtOptimizer
 
 class WifiRttViewModel : ViewModel() {
 
@@ -33,12 +36,33 @@ class WifiRttViewModel : ViewModel() {
 
     // CONFIGURATION MANAGEMENT
     // TODO change map here
-    private val _mapConfig = MutableLiveData(MapConfigs.b30)
+    private val _mapConfig = MutableLiveData(MapConfigs.levelB)
     val mapConfig : LiveData<MapConfig> get() = _mapConfig
 
     fun onNewRangingResults(newResults : List<RangingResult>) {
-        //TODO we need to update encapsulated list of <RangedAccessPoint> in
-        _rangedAccessPoints
+        val now = System.currentTimeMillis()
+        // Current index by BSSID to merge new measurements.
+        val current = _rangedAccessPoints.value.orEmpty()
+            .associateBy { it.bssid }
+            .toMutableMap()
+
+        newResults.forEach { result ->
+            val bssid = result.macAddress.toString().lowercase()
+            val existing = current[bssid]
+            if (existing == null) {
+                // Newly observed AP.
+                current[bssid] = RangedAccessPoint.newInstance(result).copy(bssid = bssid)
+            } else {
+                // Existing AP: refresh distance and timestamp.
+                existing.update(result)
+            }
+        }
+
+        // Keep APs visible for a short delay even if they temporarily disappear.
+        val freshAccessPoints = current.values
+            .filter { now - it.age <= ACCESS_POINT_TIMEOUT_MS }
+
+        _rangedAccessPoints.postValue(freshAccessPoints)
 
         // when the list is updated, we also want to update estimated location
         estimateLocation()
@@ -60,25 +84,54 @@ class WifiRttViewModel : ViewModel() {
     }
 
     private fun estimateLocation() {
-        // TODO we need to compute the estimated location by trilateration
-        // the library https://github.com/lemmingapex/trilateration
-        // will certainly helps you for the maths
+        val map = _mapConfig.value ?: return
+        val rangedAccessPoints = _rangedAccessPoints.value.orEmpty()
 
-        // you should post the coordinates [x, y, height] of the estimated position in _estimatedPosition
-        // in the second experiment, you can hardcode the height as 0.0
-        _estimatedPosition.postValue(doubleArrayOf(2500.0, 8500.0, 0.0))
+        // Keep only APs whose position is known in the active map.
+        val knownRangedAccessPoints = rangedAccessPoints
+            .mapNotNull { rangedAp ->
+                map.accessPointKnownLocations[rangedAp.bssid]?.let { knownAp ->
+                    Pair(knownAp, rangedAp.distanceMm)
+                }
+            }
 
-        //as well as the distances with each access point as a MutableMap<String, Double>
-        val estimatedDistances = mutableMapOf(
-            "bc:df:58:f2:f7:b4" to 4500.0,
-            "24:e5:0f:08:17:a9" to 2650.0,
-            "24:e5:0f:08:5c:19" to 6400.0
-        )
+        // Distances displayed in map debug mode.
+        val estimatedDistances = knownRangedAccessPoints
+            .associate { (knownAp, distanceMm) -> knownAp.macAddress to distanceMm }
+            .toMutableMap()
         _estimatedDistances.postValue(estimatedDistances)
+
+        if (knownRangedAccessPoints.size < 3) {
+            // 2D trilateration requires at least 3 points.
+            _estimatedPosition.postValue(null)
+            return
+        }
+
+        val positions = knownRangedAccessPoints
+            .map { (knownAp, _) -> doubleArrayOf(knownAp.xMm.toDouble(), knownAp.yMm.toDouble()) }
+            .toTypedArray()
+        val distances = knownRangedAccessPoints
+            .map { (_, distanceMm) -> distanceMm }
+            .toDoubleArray()
+
+        try {
+            // Solve with non-linear least squares.
+            val solver = NonLinearLeastSquaresSolver(
+                TrilaterationFunction(positions, distances),
+                LevenbergMarquardtOptimizer()
+            )
+            val location = solver.solve().point.toArray()
+            // Format expected by the UI: [x, y, height].
+            _estimatedPosition.postValue(doubleArrayOf(location[0], location[1], 0.0))
+        } catch (_: Exception) {
+            // If solver fails, hide position instead of showing inconsistent values.
+            _estimatedPosition.postValue(null)
+        }
     }
 
     companion object {
         private val TAG = WifiRttViewModel::class.simpleName
+        private const val ACCESS_POINT_TIMEOUT_MS = 15_000L
     }
 
 }
